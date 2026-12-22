@@ -6,3 +6,6 @@ seaborn==0.13.2
 numpy==2.2.4
 albumentations==1.4.20
 Pillow==11.1.0
+kagglehub>=0.3.8
+tqdm>=4.66
+optuna>=4.0

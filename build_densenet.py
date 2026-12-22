@@ -1,184 +1,227 @@
-import os
-import random
-import numpy as np
-from PIL import Image
-from tqdm import tqdm
-from collections import defaultdict, Counter
-import matplotlib.pyplot as plt
-import seaborn as sns
-from sklearn.metrics import classification_report, confusion_matrix
+"""FER2013 论文三分类（默认）与七分类对照。旧混合数据实验见 legacy/build_densenet.py。"""
 
+import argparse
+import csv
+import random
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
 import torch
-from torch import nn, optim
+from torch import nn
 from torch.utils.data import DataLoader
 from torchvision import models
+from tqdm import tqdm
 
-import albumentations as A
-from albumentations.pytorch import ToTensorV2
+from fer2013 import CLASS_SETS, PAPER_CLASSES, FaceDataset, test_samples, training_splits
+from fer_report import metrics, save_history, save_splits, save_test, write_json
 
-import kagglehub
 
-class CombinedDataset(torch.utils.data.Dataset):
-    def __init__(self, samples, transform=None):
-        self.samples = samples
-        self.transform = transform
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--classes", type=int, choices=CLASS_SETS,
+                        help="默认 3，复评时从权重读取")
+    parser.add_argument("--data-dir", type=Path, help="含 train 和 test 的 FER2013 目录，默认查找 data/fer2013")
+    parser.add_argument("--output", type=Path, help="新建结果目录，默认 runs/任务名_时间")
+    parser.add_argument("--evaluate", type=Path, help="仅复评本脚本保存的 best.pth")
+    parser.add_argument("--prepare-only", action="store_true", help="只核对数据、生成划分清单和分布图")
+    parser.add_argument("--device", choices=("cpu", "cuda", "mps"), help="默认自动选择")
+    parser.add_argument("--per-class", type=int, default=1000, help="每类训练样本数，0 使用全部")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--freeze-epochs", type=int, default=1, help="仅训练分类头的轮数")
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--patience", type=int, default=3)
+    parser.add_argument("--trials", type=int, default=0, help="Optuna 仅以验证损失调参，默认关闭")
+    parser.add_argument("--no-pretrained", action="store_true", help="离线检查用，随机初始化并训练全网")
+    args = parser.parse_args(argv)
+    if min(args.epochs, args.batch_size, args.patience, args.lr) <= 0:
+        parser.error("epochs、batch-size、patience 和 lr 必须为正数")
+    if min(args.trials, args.per_class, args.freeze_epochs) < 0:
+        parser.error("trials、per-class 和 freeze-epochs 不能为负")
+    if sum([bool(args.evaluate), args.prepare_only, bool(args.trials)]) > 1:
+        parser.error("复评、仅划分数据和调参不能同时启用")
+    return args
 
-    def __getitem__(self, idx):
-        img_path, label = self.samples[idx]
-        image = Image.open(img_path).convert("RGB")
-        image = np.array(image)
-        if self.transform:
-            image = self.transform(image=image)["image"]
-        return image, label
 
-    def __len__(self):
-        return len(self.samples)
-if __name__ == "__main__":
-    # 下载数据集
-    mma_path = kagglehub.dataset_download("mahmoudima/mma-facial-expression")
-    fer_path = kagglehub.dataset_download("msambare/fer2013")
+def build_model(num_classes, pretrained):
+    weights = models.DenseNet121_Weights.DEFAULT if pretrained else None
+    model = models.densenet121(weights=weights)
+    model.classifier = nn.Sequential(nn.Dropout(0.5), nn.Linear(model.classifier.in_features, num_classes))
+    return model
 
-    mma_train_dir = os.path.join(mma_path, "MMAFEDB/train")
-    mma_test_dir = os.path.join(mma_path, "MMAFEDB/test")
-    fer_train_dir = os.path.join(fer_path, "train")
-    fer_test_dir = os.path.join(fer_path, "test")
 
-    num_epochs = 20
-    batch_size = 32
-    patience = 8
-    lr = 1e-4
-    img_size = 224
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
-    print('Device:', device)
+def train_mode(model, epoch, freeze_epochs, pretrained):
+    model.train()
+    if pretrained:
+        # 固定早期卷积层及其 BatchNorm 统计量，第二阶段只解冻最后一组特征层。
+        model.features.requires_grad_(False).eval()
+        if epoch > freeze_epochs:
+            model.features.denseblock4.requires_grad_(True).train()
+            model.features.norm5.requires_grad_(True).train()
 
-    # 数据增强
-    train_transform = A.Compose([
-        A.Resize(img_size, img_size),
-        A.HorizontalFlip(p=0.5),
-        A.RandomBrightnessContrast(p=0.2),
-        A.Normalize(mean=(0.5,0.5,0.5), std=(0.5,0.5,0.5)),
-        ToTensorV2()
-    ])
 
-    val_transform = A.Compose([
-        A.Resize(img_size, img_size),
-        A.Normalize(mean=(0.5,0.5,0.5), std=(0.5,0.5,0.5)),
-        ToTensorV2()
-    ])
-
-    base_classes = sorted(os.listdir(mma_train_dir))
-    label2id = {label: idx for idx, label in enumerate(base_classes)}
-    id2label = {v: k for k, v in label2id.items()}
-
-    # 获取样本
-    def get_samples(root_dir):
-        samples = []
-        for label in os.listdir(root_dir):
-            if label.startswith(".") or label not in label2id:
-                continue
-            label_path = os.path.join(root_dir, label)
-            for fname in os.listdir(label_path):
-                if fname.lower().endswith((".jpg", ".png")):
-                    img_path = os.path.join(label_path, fname)
-                    samples.append((img_path, label2id[label]))
-        return samples
-
-    # 数据平衡处理
-    def balance_samples(samples, target_num=1000):
-        label_to_samples = defaultdict(list)
-        for path, label in samples:
-            label_to_samples[label].append(path)
-
-        balanced_samples = []
-        for label, paths in label_to_samples.items():
-            if len(paths) >= target_num:
-                paths = random.sample(paths, target_num)
-            else:
-                paths = paths * (target_num // len(paths)) + random.sample(paths, target_num % len(paths))
-            balanced_samples.extend([(path, label) for path in paths])
-
-        random.shuffle(balanced_samples)
-
-        # 打印每类样本数量
-        counts = Counter([label for _, label in balanced_samples])
-        print("\n📊 平衡后的训练集类别分布：")
-        for label_id in sorted(counts):
-            print(f"{id2label[label_id]:>10}: {counts[label_id]}")
-
-        return balanced_samples
-
-    # 训练集样本处理
-    all_train_samples = balance_samples(get_samples(mma_train_dir) + get_samples(fer_train_dir), 1000)
-
-    train_dataset = CombinedDataset(all_train_samples, transform=train_transform)
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=4)
-
-    # 验证集不需要平衡
-    all_val_samples = get_samples(mma_test_dir) + get_samples(fer_test_dir)
-    val_dataset = CombinedDataset(all_val_samples, transform=val_transform)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=4)
-
-    num_classes = len(label2id)
-    class_names = [label for label, _ in sorted(label2id.items(), key=lambda x: x[1])]
-
-    # 模型定义（DenseNet121）
-    model = models.densenet121(pretrained=True)
-    model.classifier = nn.Linear(model.classifier.in_features, num_classes)
-    model.to(device)
-
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
-    optimizer = optim.AdamW(model.parameters(), lr=lr)
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
-
-    best_val_loss = float("inf")
-    epochs_no_improve = 0
-
-    for epoch in range(1, num_epochs + 1):
-        model.train()
-        train_loss = 0
-        for images, labels in tqdm(train_loader, desc=f"Epoch {epoch} - Training"):
-            images, labels = images.to(device), labels.to(device)
-            optimizer.zero_grad()
-            loss = criterion(model(images), labels)
-            loss.backward()
-            optimizer.step()
-            train_loss += loss.item() * images.size(0)
-
-        scheduler.step()
-
+def run_epoch(model, loader, device, criterion=None, optimizer=None):
+    training = optimizer is not None
+    if not training:
         model.eval()
-        val_loss, correct = 0, 0
-        preds, truths = [], []
-        with torch.no_grad():
-            for images, labels in tqdm(val_loader, desc=f"Epoch {epoch} - Validation"):
-                images, labels = images.to(device), labels.to(device)
-                output = model(images)
-                val_loss += criterion(output, labels).item() * images.size(0)
-                pred_labels = output.argmax(dim=1)
-                correct += (pred_labels == labels).sum().item()
-                preds += pred_labels.cpu().tolist()
-                truths += labels.cpu().tolist()
+    loss_sum, labels, outputs = 0.0, [], []
+    with torch.set_grad_enabled(training):
+        for images, target in tqdm(loader, leave=False, disable=None):
+            images, target = images.to(device), target.to(device)
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+            logits = model(images)
+            if criterion is not None:
+                loss = criterion(logits, target)
+                loss_sum += loss.item() * len(target)
+            if training:
+                loss.backward()
+                optimizer.step()
+            labels.append(target.cpu())
+            outputs.append(logits.detach().cpu())
+    truth = torch.cat(labels).numpy()
+    return loss_sum / len(truth), truth, torch.cat(outputs)
 
-        val_loss /= len(val_dataset)
-        val_acc = correct / len(val_dataset)
-        print(f"✅ Epoch {epoch} completed | Val Loss: {val_loss:.4f} | Val Acc: {val_acc:.4f}")
 
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            torch.save(model.state_dict(), "best_densenet_model.pth")
-            epochs_no_improve = 0
-        else:
-            epochs_no_improve += 1
-            if epochs_no_improve == patience:
-                break
+def fit(config, train, val, device, out=None):
+    """只使用训练、验证样本。调参试验不写入最终模型目录。"""
+    seed = config["seed"]
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    batch_size = config["batch_size"]
+    train_loader = DataLoader(FaceDataset(train, training=True), batch_size, shuffle=True)
+    val_loader = DataLoader(FaceDataset(val), batch_size)
+    model = build_model(len(config["classes"]), config["pretrained"]).to(device)
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
+    # 优化器包含第二阶段待解冻的层。冻结期没有梯度，不会更新这些参数。
+    optimizer = torch.optim.Adam(model.parameters(), lr=config["lr"])
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config["epochs"])
+    best_loss, best_epoch = float("inf"), 0
+    history = []
+    for epoch in range(1, config["epochs"] + 1):
+        train_mode(model, epoch, config["freeze_epochs"], config["pretrained"])
+        row = {"epoch": epoch, "lr": optimizer.param_groups[0]["lr"]}
+        for split, loader, opt in (("train", train_loader, optimizer), ("val", val_loader, None)):
+            loss, truth, logits = run_epoch(model, loader, device, criterion, opt)
+            probs = logits.softmax(dim=1).numpy()
+            row[f"{split}_loss"] = loss
+            row.update({f"{split}_{key}": value for key, value in metrics(truth, probs).items()})
+        history.append(row)
+        scheduler.step()
+        print(f"Epoch {epoch:02d} | val loss {row['val_loss']:.4f} | "
+              f"accuracy {row['val_accuracy']:.4f} | macro-F1 {row['val_macro_f1']:.4f} | "
+              f"macro-AUC {row['val_macro_auc']:.4f}", flush=True)
+        if row["val_loss"] < best_loss:
+            best_loss, best_epoch = row["val_loss"], epoch
+            if out is not None:
+                torch.save({"config": config, "epoch": epoch, "state_dict": model.state_dict()},
+                           out / "best.pth")
+        elif epoch - best_epoch >= config["patience"]:
+            break
+    if out is not None:
+        save_history(out, history)
+    return best_loss
 
-    print(classification_report(truths, preds, target_names=class_names))
 
-    cm = confusion_matrix(truths, preds)
-    plt.figure(figsize=(10,8))
-    sns.heatmap(cm, annot=True, fmt='d', xticklabels=class_names, yticklabels=class_names, cmap='Blues')
-    plt.xlabel('Predicted')
-    plt.ylabel('True')
-    plt.tight_layout()
-    plt.savefig("confusion_matrix.png")
-    plt.show()
+def tune(config, train, val, device, out, trials):
+    import optuna
+
+    def objective(trial):
+        params = {
+            "lr": trial.suggest_float("lr", 1e-5, 1e-2, log=True),
+            "batch_size": trial.suggest_categorical("batch_size", [16, 32, 64]),
+            "patience": trial.suggest_int("patience", 2, 5),
+        }
+        return fit({**config, **params}, train, val, device)
+
+    study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=config["seed"]))
+    study.optimize(objective, n_trials=trials)
+    with (out / "trials.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["trial", "val_loss", *study.best_params])
+        for trial in study.trials:
+            writer.writerow([trial.number, trial.value, *[trial.params[k] for k in study.best_params]])
+    return {**config, **study.best_params}
+
+
+def restrict_to_paper(classes, samples, logits):
+    """七分类模型的附加对照：仅针对三类真值，在三列原始分数上重新做 softmax。"""
+    columns = [classes.index(name) for name in PAPER_CLASSES]
+    remap = {old: new for new, old in enumerate(columns)}
+    rows = [i for i, (_, label) in enumerate(samples) if label in remap]
+    subset = [(samples[i][0], remap[samples[i][1]]) for i in rows]
+    probs = logits[rows][:, columns].softmax(dim=1).numpy()
+    return subset, probs
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    device = torch.device(args.device or (
+        "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    ))
+    if args.evaluate:
+        checkpoint = torch.load(args.evaluate, map_location="cpu", weights_only=True)
+        config = checkpoint["config"]
+        classes = tuple(config["classes"])
+        if classes != CLASS_SETS.get(args.classes or len(classes)):
+            raise ValueError("指定类别与权重中的标签或顺序不匹配")
+    else:
+        classes = CLASS_SETS[args.classes or 3]
+        config = {
+            "classes": classes, "seed": args.seed, "per_class": args.per_class,
+            "epochs": args.epochs, "freeze_epochs": args.freeze_epochs,
+            "lr": args.lr, "batch_size": args.batch_size, "patience": args.patience,
+            "pretrained": not args.no_pretrained,
+        }
+
+    root = args.data_dir or Path("data/fer2013")
+    if args.data_dir is None and not root.exists():
+        import kagglehub
+        root = Path(kagglehub.dataset_download("msambare/fer2013"))
+    test = test_samples(root, classes)
+    out = args.output or Path("runs") / f"fer{len(classes)}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+    out.mkdir(parents=True, exist_ok=False)
+    print(f"FER2013 {classes} | data={root} | device={device} | output={out}", flush=True)
+    if not args.evaluate:
+        train, val, excluded = training_splits(root, classes, args.seed, args.per_class, test=test)
+        with (out / "excluded.csv").open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["path", "reason"])
+            writer.writerows((p.relative_to(root), reason) for p, reason in excluded)
+        print("Train exclusions:", dict(Counter(reason for _, reason in excluded)))
+        print(f"Train n={len(train)} | Val n={len(val)} | Test n={len(test)}", flush=True)
+        save_splits(out, root, classes, {"train": train, "val": val, "test": test})
+        if args.prepare_only:
+            write_json(out / "config.json", config)
+            return
+        if args.trials:
+            config = tune(config, train, val, device, out, args.trials)
+        fit(config, train, val, device, out)
+        checkpoint = torch.load(out / "best.pth", map_location="cpu", weights_only=True)
+    else:
+        save_splits(out, root, classes, {"test": test})
+
+    # 划分时仅对照测试图片的内容去重，模型选择完成后才对测试集推理和计算指标。
+    print(f"Evaluating best epoch {checkpoint['epoch']}", flush=True)
+    model = build_model(len(classes), pretrained=False)
+    model.load_state_dict(checkpoint["state_dict"])
+    model.to(device)
+    write_json(out / "config.json", {**config, "best_epoch": checkpoint["epoch"]})
+    loader = DataLoader(FaceDataset(test), batch_size=args.batch_size)
+    _, truth, logits = run_epoch(model, loader, device)
+    save_test(out, root, classes, test, truth, logits.softmax(dim=1).numpy())
+    if len(classes) == 7:
+        print("Additional comparison: 7-class model restricted to happy, neutral, surprise")
+        subset, probs = restrict_to_paper(classes, test, logits)
+        comparison = out / "restricted_3"
+        comparison.mkdir()
+        save_test(comparison, root, PAPER_CLASSES, subset,
+                  np.array([label for _, label in subset]), probs)
+
+
+if __name__ == "__main__":
+    main()
