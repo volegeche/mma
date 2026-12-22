@@ -15,6 +15,39 @@ from torch.utils.data import Dataset
 PAPER_CLASSES = ("happy", "neutral", "surprise")
 ALL_CLASSES = ("angry", "disgust", "fear", "happy", "neutral", "sad", "surprise")
 CLASS_SETS = {3: PAPER_CLASSES, 7: ALL_CLASSES}
+VALENCE_CLASSES = ("negative", "neutral", "positive")
+
+
+def valence_indices(surprise="neutral"):
+    """将表情标签映射为倾向代理标签。惊讶归中性为主实验，归正向为敏感性分析。"""
+    if surprise not in ("neutral", "positive"):
+        raise ValueError("surprise 只能归入 neutral 或 positive")
+    groups = {
+        "angry": "negative", "disgust": "negative", "fear": "negative", "sad": "negative",
+        "happy": "positive", "neutral": "neutral", "surprise": surprise,
+    }
+    return tuple(VALENCE_CLASSES.index(groups[name]) for name in ALL_CLASSES)
+
+
+def map_samples(samples, classes, surprise="neutral"):
+    """从统一的七类样本清单派生任务，保留路径、次序及过采样次数。"""
+    if classes == VALENCE_CLASSES:
+        indices = valence_indices(surprise)
+        return [(p, indices[i]) for p, i in samples]
+    if classes == PAPER_CLASSES:
+        mapping = {ALL_CLASSES.index(name): i for i, name in enumerate(PAPER_CLASSES)}
+        return [(p, mapping[i]) for p, i in samples if i in mapping]
+    if classes == ALL_CLASSES:
+        return samples
+    raise ValueError("未知的 FER2013 任务")
+
+
+def aggregate_valence(probabilities, surprise="neutral"):
+    """对互斥的七类 softmax 概率分组求和，保留非最大类别贡献的概率。"""
+    if probabilities.ndim != 2 or probabilities.shape[1] != len(ALL_CLASSES):
+        raise ValueError("需要按 ALL_CLASSES 排列的七列概率")
+    membership = np.eye(len(VALENCE_CLASSES), dtype=probabilities.dtype)[list(valence_indices(surprise))]
+    return probabilities @ membership
 
 
 def image_paths(root: Path, split: str, name: str):

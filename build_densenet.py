@@ -1,4 +1,4 @@
-"""FER2013 论文三分类（默认）与七分类对照。旧混合数据实验见 legacy/build_densenet.py。"""
+"""FER2013 论文三分类（默认）、七分类与情绪倾向分类。"""
 
 import argparse
 import csv
@@ -14,20 +14,25 @@ from torch.utils.data import DataLoader
 from torchvision import models
 from tqdm import tqdm
 
-from fer2013 import CLASS_SETS, PAPER_CLASSES, FaceDataset, test_samples, training_splits
+from fer2013 import (
+    ALL_CLASSES, CLASS_SETS, PAPER_CLASSES, VALENCE_CLASSES, FaceDataset,
+    map_samples, test_samples, training_splits,
+)
 from fer_report import metrics, save_history, save_splits, save_test, write_json
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--classes", type=int, choices=CLASS_SETS,
-                        help="默认 3，复评时从权重读取")
+    task = parser.add_mutually_exclusive_group()
+    task.add_argument("--classes", type=int, choices=CLASS_SETS, help="默认 3，复评时从权重读取")
+    task.add_argument("--valence", action="store_true", help="从七种表情派生倾向标签，训练独立三分类模型")
+    task.add_argument("--shared-split", action="store_true", help="在七类统一去重及划分后只训练论文三类")
     parser.add_argument("--data-dir", type=Path, help="含 train 和 test 的 FER2013 目录，默认查找 data/fer2013")
     parser.add_argument("--output", type=Path, help="新建结果目录，默认 runs/任务名_时间")
     parser.add_argument("--evaluate", type=Path, help="仅复评本脚本保存的 best.pth")
     parser.add_argument("--prepare-only", action="store_true", help="只核对数据、生成划分清单和分布图")
     parser.add_argument("--device", choices=("cpu", "cuda", "mps"), help="默认自动选择")
-    parser.add_argument("--per-class", type=int, default=1000, help="每类训练样本数，0 使用全部")
+    parser.add_argument("--per-class", type=int, default=1000, help="每种原始表情的训练样本数，0 使用全部")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--freeze-epochs", type=int, default=1, help="仅训练分类头的轮数")
@@ -163,16 +168,19 @@ def main(argv=None):
     device = torch.device(args.device or (
         "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     ))
+    requested = (VALENCE_CLASSES if args.valence else PAPER_CLASSES if args.shared_split
+                 else CLASS_SETS.get(args.classes))
     if args.evaluate:
         checkpoint = torch.load(args.evaluate, map_location="cpu", weights_only=True)
         config = checkpoint["config"]
         classes = tuple(config["classes"])
-        if classes != CLASS_SETS.get(args.classes or len(classes)):
+        if classes not in (ALL_CLASSES, PAPER_CLASSES, VALENCE_CLASSES) or (requested and classes != requested):
             raise ValueError("指定类别与权重中的标签或顺序不匹配")
     else:
-        classes = CLASS_SETS[args.classes or 3]
+        classes = requested or PAPER_CLASSES
         config = {
             "classes": classes, "seed": args.seed, "per_class": args.per_class,
+            "shared_split": classes != PAPER_CLASSES or args.shared_split,
             "epochs": args.epochs, "freeze_epochs": args.freeze_epochs,
             "lr": args.lr, "batch_size": args.batch_size, "patience": args.patience,
             "pretrained": not args.no_pretrained,
@@ -182,12 +190,19 @@ def main(argv=None):
     if args.data_dir is None and not root.exists():
         import kagglehub
         root = Path(kagglehub.dataset_download("msambare/fer2013"))
-    test = test_samples(root, classes)
-    out = args.output or Path("runs") / f"fer{len(classes)}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+    shared = classes != PAPER_CLASSES or (not args.evaluate and args.shared_split)
+    source_classes = ALL_CLASSES if shared else PAPER_CLASSES
+    source_test = test_samples(root, source_classes)
+    test = map_samples(source_test, classes) if shared else source_test
+    prefix = "valence" if classes == VALENCE_CLASSES else f"fer{len(classes)}"
+    out = args.output or Path("runs") / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S_%f}"
     out.mkdir(parents=True, exist_ok=False)
     print(f"FER2013 {classes} | data={root} | device={device} | output={out}", flush=True)
     if not args.evaluate:
-        train, val, excluded = training_splits(root, classes, args.seed, args.per_class, test=test)
+        train, val, excluded = training_splits(root, source_classes, args.seed, args.per_class, test=source_test)
+        if shared:
+            train = map_samples(train, classes)
+            val = map_samples(val, classes)
         with (out / "excluded.csv").open("w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(["path", "reason"])

@@ -63,6 +63,36 @@ def save_history(out, rows):
     fig.savefig(out / "curves.png", dpi=150)
 
 
+def plot_comparison(out, scores):
+    """只在同一批图片、同一组目标标签内比较两种决策。"""
+    panels = [
+        ("Paper expressions", "paper", "seven_restricted"),
+        ("Derived valence labels", "valence", "seven_valence_neutral"),
+    ]
+    fig = Figure(figsize=(11, 4.4), layout="constrained")
+    axes = fig.subplots(1, 2)
+    y = np.arange(3)
+    for ax, (title, direct, derived) in zip(axes, panels):
+        for name, offset, color, label in [
+            (direct, -0.18, "#146C69", "Direct training"),
+            (derived, 0.18, "#5065AD", "From seven outputs"),
+        ]:
+            values = [scores[name][k] for k in ("accuracy", "macro_f1", "macro_auc")]
+            bars = ax.barh(y + offset, values, 0.31, color=color, label=label)
+            ax.bar_label(bars, fmt="%.3f", padding=4, fontsize=9)
+        ax.set_yticks(y, ["Accuracy", "Macro-F1", "Macro-AUC"])
+        ax.set(xlim=(0, 1.14), xticks=np.linspace(0, 1, 6))
+        ax.set_title(f"{title}  ·  {scores[direct]['n']:,} test images", pad=12)
+        ax.spines[:].set_visible(False)
+        ax.tick_params(length=0)
+        ax.set_axisbelow(True)
+        ax.grid(axis="x", color="#E2E7EF")
+        ax.invert_yaxis()
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center",
+               ncols=2, frameon=False)
+    fig.savefig(out / "comparison.png", dpi=160)
+
+
 def save_test(out, root, classes, samples, truth, probabilities):
     pred = probabilities.argmax(axis=1)
     result = metrics(truth, probabilities)
