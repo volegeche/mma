@@ -17,7 +17,44 @@ python build_densenet.py
 
 程序优先读取 `data/fer2013`，找不到该目录时通过 KaggleHub 获取 `msambare/fer2013`，并由 torchvision 获取 ImageNet 权重。也可用 `--data-dir /path/to/fer2013` 指定目录，下面应包含 `train/<英文标签>/` 和 `test/<英文标签>/`。只提供三类文件夹也能运行默认实验。自动选择 CUDA、MPS 或 CPU，可用 `--device cpu` 等手动指定。
 
-## 三种可以比较的结果
+## 1.0.2 对照实验
+
+查看[本次实验结果和逐图配对分析](experiments/1.0.2/README.md)。
+
+要看单独训练三类是否有收益，先固定测试图片和可选标签。下面的命令依次训练三个模型，给七分类模型附加三种决策规则，共生成六组结果。
+
+```bash
+python compare_fer2013.py --epochs 4 --output runs/experiment
+# 已有三组结果时，仅校验并重新汇总
+python compare_fer2013.py --summarize runs/experiment
+```
+
+对照入口默认 4 轮，单独训练入口仍默认最多 30 轮。支持 `--seed`、`--per-class`、`--batch-size`、`--device` 和 `--data-dir`。快速实验使用 4 轮余弦退火，和从 30 轮计划中截取前 4 轮的学习率不同。
+
+| 报告名 | 模型与决策 | 可直接配对的结果 |
+| --- | --- | --- |
+| `seven` | 识别七种具体表情 | 七分类基准，单独报告 |
+| `paper` | 单独训练开心、中性、惊讶 | `seven_restricted` |
+| `seven_restricted` | 七分类模型在论文三类图片上，只允许上述三个答案 | `paper` |
+| `valence` | 从七类标签派生负向、中性、正向，直接训练三个输出 | `seven_valence_neutral` |
+| `seven_valence_neutral` | 七分类概率分组求和，惊讶归中性 | `valence` |
+| `seven_valence_positive` | 将惊讶改归正向，同步改变真实标签和概率分组 | 仅检查映射假设的影响 |
+
+倾向实验的负向组包含愤怒、厌恶、恐惧、悲伤，正向组包含开心，中性组包含中性和惊讶。七类模型先计算每个具体表情的概率，再将同组概率相加，取概率总和最高的组。这些倾向标签来自人为映射，不能验证人物的真实感受。惊讶归正向时任务定义已经改变，不应据此挑选分数较高的分组。
+
+对照入口统一用全部七类做去重和划分。七分类与倾向分类训练样本逐条相同，论文组取其中三类。每种原始表情默认取 1,000 个样本，因此倾向训练集的负向、中性、正向分别为 4,000、2,000、1,000 个。七分类比论文模型看到了更多图片，每轮更新次数也更多。比较反映这两套实际训练方案的差异，不能单独归因于输出层维度。
+
+汇总前会核对各组配置、最低验证损失轮次、划分清单和预测文件。实验目录的 `comparison.csv` 给出测试分数，`comparison.png` 展示两组配对结果，`comparison.json` 另含最佳轮次验证结果和逐图配对计数。`direct_only` 表示只有直接训练的模型预测正确，`derived_only` 表示只有七分类模型派生的决策正确。正的 `accuracy_delta_pp` 表示直接训练的准确率较高，单位为百分点。
+
+如需分别运行，可用下面的等效命令，再运行上方的 `--summarize`。
+
+```bash
+python build_densenet.py --classes 7 --epochs 4 --output runs/experiment/seven
+python build_densenet.py --shared-split --epochs 4 --output runs/experiment/paper
+python build_densenet.py --valence --epochs 4 --output runs/experiment/valence
+```
+
+## 1.0.1 独立训练与复评
 
 | 实验 | 训练标签 | 测试图片 | 候选标签 |
 | --- | --- | --- | --- |
@@ -32,7 +69,7 @@ python build_densenet.py --classes 7 --output runs/seven
 python build_densenet.py --evaluate runs/paper/best.pth --output runs/recheck
 ```
 
-要判断单独训练三类是否有收益，比较 `runs/paper/test.json` 与 `runs/seven/restricted_3/test.json`，两者需用相同的 FER2013 版本和划分种子。七分类附加对照沿用同一次推理的原始分数，不丢弃原本预测到另外四类的图片。七分类完整结果保存在 `runs/seven/test.json`，它覆盖更广的任务，不宜直接相减得出模型改进幅度。
+单独执行 `--classes 3` 只读取三个类别的文件夹。需要严格对齐七分类清单时请改用 `--shared-split`。复评时根据权重内保存的类别顺序识别任务，无须指定类别数。
 
 ## 实验设置
 

@@ -46,8 +46,10 @@ def aggregate_valence(probabilities, surprise="neutral"):
     """对互斥的七类 softmax 概率分组求和，保留非最大类别贡献的概率。"""
     if probabilities.ndim != 2 or probabilities.shape[1] != len(ALL_CLASSES):
         raise ValueError("需要按 ALL_CLASSES 排列的七列概率")
-    membership = np.eye(len(VALENCE_CLASSES), dtype=probabilities.dtype)[list(valence_indices(surprise))]
-    return probabilities @ membership
+    groups = np.asarray(valence_indices(surprise))
+    return np.column_stack([
+        probabilities[:, groups == i].sum(axis=1) for i in range(len(VALENCE_CLASSES))
+    ])
 
 
 def image_paths(root: Path, split: str, name: str):

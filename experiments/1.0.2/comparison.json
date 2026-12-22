@@ -1,0 +1,95 @@
+{
+  "settings": {
+    "seed": 42,
+    "per_class": 1000,
+    "epochs": 4,
+    "freeze_epochs": 1,
+    "lr": 0.0001,
+    "batch_size": 32,
+    "patience": 3,
+    "pretrained": true
+  },
+  "validation": {
+    "seven": {
+      "train_n": 7000,
+      "val_n": 5381,
+      "epoch": 4,
+      "loss": 1.4485102285574059,
+      "accuracy": 0.5073406430031593,
+      "macro_f1": 0.4526914718538029,
+      "macro_auc": 0.8432852530620619
+    },
+    "paper": {
+      "train_n": 3000,
+      "val_n": 2862,
+      "epoch": 3,
+      "loss": 0.666705083047319,
+      "accuracy": 0.7854647099930119,
+      "macro_f1": 0.7659969578322365,
+      "macro_auc": 0.9203403329698473
+    },
+    "valence": {
+      "train_n": 7000,
+      "val_n": 5381,
+      "epoch": 4,
+      "loss": 0.7713315645362604,
+      "accuracy": 0.7076751533172273,
+      "macro_f1": 0.691109312564724,
+      "macro_auc": 0.8664088062927316
+    }
+  },
+  "test": {
+    "seven": {
+      "n": 7178,
+      "accuracy": 0.5015324602953469,
+      "macro_f1": 0.44945849933482407,
+      "macro_auc": 0.8413801123336325
+    },
+    "paper": {
+      "n": 3838,
+      "accuracy": 0.8009379885356956,
+      "macro_f1": 0.7917881139042432,
+      "macro_auc": 0.9332627203542386
+    },
+    "valence": {
+      "n": 7178,
+      "accuracy": 0.706603510727222,
+      "macro_f1": 0.696845051140574,
+      "macro_auc": 0.8672720609484527
+    },
+    "seven_restricted": {
+      "n": 3838,
+      "accuracy": 0.8210005211047421,
+      "macro_f1": 0.81386882310927,
+      "macro_auc": 0.9440430357711156
+    },
+    "seven_valence_neutral": {
+      "n": 7178,
+      "accuracy": 0.6823627751462803,
+      "macro_f1": 0.6638599001543407,
+      "macro_auc": 0.8578697676522484
+    },
+    "seven_valence_positive": {
+      "n": 7178,
+      "accuracy": 0.6851490665923655,
+      "macro_f1": 0.6046527541856493,
+      "macro_auc": 0.8481736047048871
+    }
+  },
+  "paired": {
+    "paper": {
+      "direct_only": 123,
+      "derived_only": 200,
+      "both_correct": 2951,
+      "both_wrong": 564,
+      "accuracy_delta_pp": -2.0062532569046443
+    },
+    "valence": {
+      "direct_only": 497,
+      "derived_only": 323,
+      "both_correct": 4575,
+      "both_wrong": 1783,
+      "accuracy_delta_pp": 2.4240735580941752
+    }
+  }
+}
